@@ -54,9 +54,17 @@ public class StockServiceImpl implements StockService {
     
     // 请求间隔（毫秒），避免被限流
     private static final int REQUEST_INTERVAL = 300;
+    
+    // 全局速率限制器：每分钟最多100次请求
+    private static final int MAX_REQUESTS_PER_MINUTE = 100;
+    private static final long MIN_INTERVAL_MS = 60000 / MAX_REQUESTS_PER_MINUTE; // 每次请求最小间隔600ms
+    private static volatile long lastRequestTime = 0;
 
     private String httpGet(String url) {
         try {
+            // 获取许可，如果超过限制则等待
+            acquireRateLimitPermit();
+            
             return HttpRequest.get(url)
                     .header("Referer", "https://finance.sina.com.cn")
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -67,6 +75,26 @@ public class StockServiceImpl implements StockService {
         } catch (Exception e) {
             log.error("HTTP请求失败: {}", url, e);
             return null;
+        }
+    }
+    
+    /**
+     * 获取速率限制许可，控制每秒最多MAX_REQUESTS_PER_SECOND次请求
+     * 使用简单的令牌桶算法：确保两次请求之间至少间隔MIN_INTERVAL_MS毫秒
+     */
+    private void acquireRateLimitPermit() throws InterruptedException {
+        synchronized (StockServiceImpl.class) {
+            long currentTime = System.currentTimeMillis();
+            long timeSinceLastRequest = currentTime - lastRequestTime;
+            
+            if (timeSinceLastRequest < MIN_INTERVAL_MS) {
+                // 需要等待，以确保不超过速率限制
+                long waitTime = MIN_INTERVAL_MS - timeSinceLastRequest;
+                Thread.sleep(waitTime);
+            }
+            
+            // 更新最后请求时间
+            lastRequestTime = System.currentTimeMillis();
         }
     }
 
@@ -2072,10 +2100,7 @@ public class StockServiceImpl implements StockService {
                             
                             stockSuccess++;
                             
-                            // 控制请求频率（每10条数据休眠一次）
-                            if (stockSuccess % 10 == 0) {
-                                Thread.sleep(REQUEST_INTERVAL);
-                            }
+                            // 不再需要在这里休眠，因为httpGet方法已经做了全局速率控制
                         } catch (Exception e) {
                             stockFail++;
                             log.error("股票 {} 处理第 {} 条数据时出错: {}", stockCode, i, e.getMessage());
