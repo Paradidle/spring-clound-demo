@@ -242,9 +242,22 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
                     // 补充股票名称
                     result.put("stockName", stock.getStockName());
                     
-                    // 应用后置策略：根据大盘位置判断板块匹配度
-                    String strategyAdvice = applyPostStrategy(stock.getStockName(), result, finalMarketStrategy);
-                    result.put("strategyAdvice", strategyAdvice);
+                    // 本地预过滤：检查是否在箱顶区域（R > 0.75）
+                    Double rValue = (Double) result.get("R");
+                    Boolean validStrategy = (Boolean) result.get("validStrategy");
+                    
+                    if (validStrategy != null && validStrategy && rValue != null && rValue > 0.75) {
+                        // 箱顶区域，跳过AI分析，直接使用规则生成建议
+                        log.debug("股票 {} R值={:.2f} 处于箱顶区域，跳过AI分析", stock.getStockCode(), rValue);
+                        String simpleAdvice = generateSimpleAdviceForBoxTop(stock.getStockName(), result, finalMarketStrategy);
+                        result.put("strategyAdvice", simpleAdvice);
+                        result.put("aiSkipped", true); // 标记为跳过AI
+                    } else {
+                        // 应用后置策略：根据大盘位置判断板块匹配度（调用AI）
+                        String strategyAdvice = applyPostStrategy(stock.getStockName(), result, finalMarketStrategy);
+                        result.put("strategyAdvice", strategyAdvice);
+                        result.put("aiSkipped", false); // 标记为已调用AI
+                    }
                     
                     // 保存单个股票的结果到文件
                     saveSingleStockResult(result);
@@ -824,8 +837,12 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
     /**
      * 分析上证指数当前位置
      */
+    /**
+     * 分析上证指数当前位置和趋势
+     * @return 大盘位置阶段：BOX_BOTTOM(箱底), RISING_MID(上涨中段), BOX_TOP(箱顶), FALLING_MID(下跌中段)
+     */
     private String analyzeMarketIndexPosition() {
-        log.info("开始分析上证指数(000001)箱体位置");
+        log.info("开始分析上证指数(000001)箱体位置和趋势");
         
         try {
             // 获取上证指数的K线数据
@@ -833,7 +850,7 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
             
             if (marketResult == null || !Boolean.TRUE.equals(marketResult.get("validStrategy"))) {
                 log.warn("上证指数箱体分析失败，使用默认策略");
-                return "AGGRESSIVE"; // 默认进攻型
+                return "RISING_MID"; // 默认上涨中段
             }
             
             Double rValue = (Double) marketResult.get("R");
@@ -841,32 +858,56 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
             
             log.info("上证指数 R值: {}, 位置: {}", rValue, position);
             
-            // 根据R值判断大盘策略
-            if (rValue != null) {
-                if (rValue > 0.75) {
-                    log.info("大盘处于箱顶区域 -> 防守型策略");
-                    return "DEFENSIVE";
-                } else if (rValue < 0.25) {
-                    log.info("大盘处于箱底区域 -> 复苏型策略");
-                    return "RECOVERY";
-                } else {
-                    log.info("大盘处于中部区域 -> 进攻型策略");
-                    return "AGGRESSIVE";
+            // 根据R值和位置判断大盘所处阶段
+            if (rValue != null && position != null) {
+                // 箱底区域：R < 0.25
+                if (rValue < 0.25) {
+                    // 进一步判断是底部震荡还是开始上攻
+                    if (position.contains("底部") || position.contains("一买") || position.contains("二买")) {
+                        log.info("大盘处于箱底区域 -> BOX_BOTTOM");
+                        return "BOX_BOTTOM";
+                    }
+                }
+                // 箱顶区域：R > 0.75
+                else if (rValue > 0.75) {
+                    // 进一步判断是顶部滞涨还是开始下跌
+                    if (position.contains("顶部") || position.contains("一卖") || position.contains("二卖")) {
+                        log.info("大盘处于箱顶区域 -> BOX_TOP");
+                        return "BOX_TOP";
+                    }
+                }
+                // 中部区域：0.25 <= R <= 0.75
+                else {
+                    // 根据位置描述判断是上涨中段还是下跌中段
+                    if (position.contains("上涨") || position.contains("三买") || position.contains("主升")) {
+                        log.info("大盘处于上涨中段 -> RISING_MID");
+                        return "RISING_MID";
+                    } else if (position.contains("下跌") || position.contains("调整") || position.contains("回落")) {
+                        log.info("大盘处于下跌中段 -> FALLING_MID");
+                        return "FALLING_MID";
+                    } else {
+                        // 默认判断为上涨中段
+                        log.info("大盘处于中部区域，默认判断为上涨中段 -> RISING_MID");
+                        return "RISING_MID";
+                    }
                 }
             }
             
-            return "AGGRESSIVE"; // 默认
+            return "RISING_MID"; // 默认
             
         } catch (Exception e) {
             log.error("分析上证指数失败", e);
-            return "AGGRESSIVE"; // 出错时使用默认策略
+            return "RISING_MID"; // 出错时使用默认策略
         }
     }
     
     /**
      * 应用后置策略：调用AI模型识别板块并综合评估
      */
-    private String applyPostStrategy(String stockName, Map<String, Object> stockResult, String marketStrategy) {
+    /**
+     * 应用后置策略：根据大盘位置和板块轮动规律给出综合评分
+     */
+    private String applyPostStrategy(String stockName, Map<String, Object> stockResult, String marketPhase) {
         // 检查策略是否有效
         Boolean validStrategy = (Boolean) stockResult.get("validStrategy");
         if (validStrategy == null || !validStrategy) {
@@ -882,12 +923,12 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
         String advice = (String) stockResult.get("advice");
         
         // 构建AI分析的上下文信息
-        String marketContext = getMarketContextDescription(marketStrategy);
+        String marketContext = getMarketContextDescription(marketPhase);
         
         // 调用AI模型进行板块识别和综合评估
         try {
             String aiPrompt = buildPostStrategyPrompt(
-                stockName, marketStrategy, marketContext,
+                stockName, marketPhase, marketContext,
                 position, rValue, boxTop, boxBottom, currentPrice, advice
             );
             
@@ -905,6 +946,18 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
             String identifiedSector = jsonObject.getString("identifiedSector");
             if (identifiedSector != null && !identifiedSector.isEmpty()) {
                 resultAdvice.append(" | 【板块】").append(identifiedSector);
+            }
+            
+            // 添加板块匹配情况
+            Boolean isHighValueSector = jsonObject.getBoolean("isHighValueSector");
+            if (isHighValueSector != null) {
+                resultAdvice.append(isHighValueSector ? " | 【匹配】高性价比" : " | 【匹配】一般");
+            }
+            
+            // 添加各项得分
+            Integer totalScore = jsonObject.getInteger("totalScore");
+            if (totalScore != null) {
+                resultAdvice.append(" | 【得分】").append(totalScore);
             }
             
             // 添加AI的评级和建议
@@ -927,40 +980,107 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
         } catch (Exception e) {
             log.error("AI评估失败，使用规则降级: {}", stockName, e);
             // AI失败时使用基于规则的降级方案
-            return applyRuleBasedStrategy(stockName, stockResult, marketStrategy);
+            return applyRuleBasedStrategy(stockName, stockResult, marketPhase);
         }
     }
     
     /**
      * 获取大盘策略描述
      */
-    private String getMarketContextDescription(String marketStrategy) {
-        switch (marketStrategy) {
-            case "DEFENSIVE":
-                return "箱顶-防守为主";
-            case "RECOVERY":
-                return "箱底-布局复苏";
-            case "AGGRESSIVE":
+    private String getMarketContextDescription(String marketPhase) {
+        switch (marketPhase) {
+            case "BOX_BOTTOM":
+                return "箱底-布局良机";
+            case "RISING_MID":
+                return "上涨中段-积极做多";
+            case "BOX_TOP":
+                return "箱顶-谨慎防守";
+            case "FALLING_MID":
+                return "下跌中段-避险为主";
             default:
-                return "中部-积极进攻";
+                return "未知阶段";
         }
+    }
+    
+    /**
+     * 根据大盘位置获取高性价比板块列表（≥4星）
+     * @param marketPhase 大盘位置阶段
+     * @return 高性价比板块及其推荐理由的Map，key为板块名称，value为推荐理由
+     */
+    private Map<String, String> getHighValueSectors(String marketPhase) {
+        Map<String, String> highValueSectors = new HashMap<>();
+        
+        switch (marketPhase) {
+            case "BOX_BOTTOM": // 箱底阶段
+                highValueSectors.put("券商", "反弹绝对先锋★★★★★");
+                highValueSectors.put("半导体/科技", "弹性最大★★★★★");
+                highValueSectors.put("军工", "底部事件催化★★★★");
+                highValueSectors.put("医药", "刚需托底★★★★");
+                highValueSectors.put("新能源", "政策底+超跌★★★★");
+                highValueSectors.put("房地产", "政策博弈最佳★★★★");
+                highValueSectors.put("互联网/传媒", "超跌反弹快★★★★");
+                highValueSectors.put("建材/基建", "稳增长首选★★★★");
+                break;
+                
+            case "RISING_MID": // 上涨中段
+                highValueSectors.put("半导体/科技", "主升浪主力★★★★★");
+                highValueSectors.put("白酒", "消费确定性★★★★★");
+                highValueSectors.put("题材/概念", "赚钱效应最强★★★★★");
+                highValueSectors.put("券商", "量价齐升受益★★★★");
+                highValueSectors.put("煤炭/石油", "经济复苏主线★★★★");
+                highValueSectors.put("消费(食品/家电)", "业绩确定性★★★★");
+                highValueSectors.put("互联网/传媒", "弹性大★★★★");
+                break;
+                
+            case "BOX_TOP": // 箱顶阶段
+                highValueSectors.put("银行", "避险资金涌入★★★★★");
+                highValueSectors.put("黄金/有色", "避险+抗通胀★★★★");
+                highValueSectors.put("公用事业", "极端防御★★★★");
+                highValueSectors.put("医药", "防御属性强★★★★");
+                highValueSectors.put("消费(食品/家电)", "刚需防御★★★★");
+                break;
+                
+            case "FALLING_MID": // 下跌中段
+                highValueSectors.put("银行", "跷跷板效应★★★★★");
+                highValueSectors.put("公用事业", "亏最少★★★★★");
+                highValueSectors.put("黄金/有色", "避险首选★★★★");
+                highValueSectors.put("医药", "跌幅小★★★★");
+                break;
+                
+            default:
+                log.warn("未知的大盘位置阶段: {}", marketPhase);
+                break;
+        }
+        
+        log.info("大盘处于{}阶段，高性价比板块数量: {}", marketPhase, highValueSectors.size());
+        return highValueSectors;
     }
     
     /**
      * 构建后置策略AI Prompt
      */
     private String buildPostStrategyPrompt(
-        String stockName, String marketStrategy, String marketContext,
+        String stockName, String marketPhase, String marketContext,
         String position, Double rValue, Double boxTop, Double boxBottom, 
         Double currentPrice, String advice
     ) {
         StringBuilder sb = new StringBuilder();
         
-        sb.append("【任务】股票投资策略综合评估（含板块识别）\n\n");
+        sb.append("【任务】股票投资策略综合评估（含板块识别和性价比评分）\n\n");
         
         sb.append("【当前市场环境】\n");
         sb.append("大盘状态: ").append(marketContext).append("\n");
-        sb.append("策略类型: ").append(marketStrategy).append("\n\n");
+        sb.append("阶段类型: ").append(marketPhase).append("\n\n");
+        
+        // 添加高性价比板块列表
+        Map<String, String> highValueSectors = getHighValueSectors(marketPhase);
+        if (!highValueSectors.isEmpty()) {
+            sb.append("【当前阶段高性价比板块（≥4星）】\n");
+            for (Map.Entry<String, String> entry : highValueSectors.entrySet()) {
+                sb.append("- ").append(entry.getKey()).append("：").append(entry.getValue()).append("\n");
+            }
+            sb.append("\n");
+        }
         
         sb.append("【个股信息】\n");
         sb.append("股票名称: ").append(stockName).append("\n");
@@ -981,25 +1101,39 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
         sb.append("   - 例如：宁德时代 → 新能源/锂电池板块\n");
         sb.append("   - 例如：工商银行 → 银行板块\n");
         sb.append("   - 例如：中国旅游 → 旅游板块\n");
-        sb.append("2. **板块匹配度**：判断该股票所属板块是否符合当前大盘推荐的板块类型\n");
-        sb.append("   - 防守型(DEFENSIVE)推荐：银行、农业、军工、能源等\n");
-        sb.append("   - 进攻型(AGGRESSIVE)推荐：科技、半导体、光刻机、机器人等\n");
-        sb.append("   - 复苏型(RECOVERY)推荐：旅游、酒店、物流、航运、中药等\n");
+        sb.append("2. **板块匹配度评估**：判断该股票所属板块是否在当前阶段的高性价比板块列表中\n");
+        sb.append("   - 如果板块在高性价比列表中，说明符合当前大盘阶段的轮动规律\n");
+        sb.append("   - 如果不在列表中，说明该板块当前性价比不高\n");
         sb.append("3. **位置评估**：评估个股在箱体中的相对位置（R值）\n");
-        sb.append("4. **综合评级**：综合考虑大盘环境、板块匹配、个股位置，给出投资评级\n\n");
+        sb.append("   - R < 0.25：箱底区域，适合买入\n");
+        sb.append("   - 0.25 <= R <= 0.75：中部区域，观望或持有\n");
+        sb.append("   - R > 0.75：箱顶区域，考虑卖出\n");
+        sb.append("4. **综合评分**：综合考虑大盘环境、板块匹配度、个股位置，给出0-100的分数\n");
+        sb.append("   - 板块匹配度高（在高性价比列表中）+30分\n");
+        sb.append("   - 个股位置好（R < 0.3）+30分\n");
+        sb.append("   - 个股位置中等（0.3 <= R <= 0.7）+15分\n");
+        sb.append("   - 个股位置差（R > 0.7）+0分\n");
+        sb.append("   - 大盘与个股位置共振（如大盘箱底+个股箱底）+20分\n");
+        sb.append("   - 其他因素（成交量、趋势等）+20分\n\n");
         
-        sb.append("【评级标准】\n");
-        sb.append("⭐⭐⭐ 完美选股：大盘底部+个股箱底+板块匹配复苏策略，或大盘顶部+个股箱顶+板块匹配防守策略\n");
-        sb.append("⭐⭐ 优秀选股：大盘与个股位置合理，板块基本匹配\n");
-        sb.append("⭐ 关注：有一定机会但存在风险\n");
-        sb.append("⚠️ 观望：位置不佳或板块不匹配\n");
-        sb.append("❌ 不推荐：明显不符合当前策略\n\n");
+        sb.append("【评分标准】\n");
+        sb.append("80-100分：⭐⭐⭐ 强烈推荐 - 板块匹配+位置极佳\n");
+        sb.append("60-79分：⭐⭐ 推荐关注 - 板块或位置较好\n");
+        sb.append("40-59分：⭐ 谨慎观察 - 有一定机会但存在风险\n");
+        sb.append("20-39分：⚠️ 暂不推荐 - 位置不佳或板块不匹配\n");
+        sb.append("0-19分：❌ 回避 - 明显不符合当前策略\n\n");
         
         sb.append("【输出格式】直接返回JSON：\n");
         sb.append("{\n");
         sb.append("  \"identifiedSector\": \"识别出的板块名称\",\n");
-        sb.append("  \"sectorMatch\": \"板块是否匹配当前策略（是/否）\",\n");
-        sb.append("  \"rating\": \"评级（⭐⭐⭐/⭐⭐/⭐/⚠️/❌）\",\n");
+        sb.append("  \"isHighValueSector\": true/false,  // 是否在高性价比板块列表中\n");
+        sb.append("  \"sectorMatchReason\": \"板块匹配的理由（30字以内）\",\n");
+        sb.append("  \"positionScore\": 30,  // 位置得分（0-30）\n");
+        sb.append("  \"sectorScore\": 30,  // 板块得分（0-30）\n");
+        sb.append("  \"resonanceScore\": 20,  // 共振得分（0-20）\n");
+        sb.append("  \"otherScore\": 15,  // 其他因素得分（0-20）\n");
+        sb.append("  \"totalScore\": 95,  // 总分（0-100）\n");
+        sb.append("  \"rating\": \"⭐⭐⭐\",  // 评级\n");
         sb.append("  \"reason\": \"简短说明理由（30字以内）\",\n");
         sb.append("  \"suggestion\": \"操作建议（买入/观望/卖出，10字以内）\"\n");
         sb.append("}\n\n");
@@ -1012,25 +1146,67 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
     /**
      * 基于规则的降级策略（当AI失败时使用）
      */
-    private String applyRuleBasedStrategy(String stockName, Map<String, Object> stockResult, String marketStrategy) {
+    private String applyRuleBasedStrategy(String stockName, Map<String, Object> stockResult, String marketPhase) {
         StringBuilder sb = new StringBuilder();
         
-        sb.append("【大盘】").append(getMarketContextDescription(marketStrategy));
+        sb.append("【大盘】").append(getMarketContextDescription(marketPhase));
         sb.append(" | 【个股】").append(stockResult.get("position"));
-        sb.append(" | 【板块】基于规则评估");
         
         // 简单的板块判断逻辑
         String sectorType = inferSectorType(stockName);
-        boolean sectorMatch = checkSectorMatch(sectorType, marketStrategy);
         
-        sb.append(" | ").append(sectorMatch ? "板块匹配" : "板块不匹配");
+        // 获取高性价比板块列表
+        Map<String, String> highValueSectors = getHighValueSectors(marketPhase);
+        boolean isHighValueSector = false;
+        String matchedSector = "";
+        
+        // 检查股票所属板块是否在高性价比列表中
+        for (String sector : highValueSectors.keySet()) {
+            if (sectorType != null && sector.contains(sectorType)) {
+                isHighValueSector = true;
+                matchedSector = sector;
+                break;
+            }
+        }
+        
+        sb.append(" | 【板块】").append(isHighValueSector ? matchedSector + "(高性价比)" : sectorType + "(一般)");
+        
+        // 计算简单评分
+        int totalScore = 0;
+        
+        // 板块得分
+        if (isHighValueSector) {
+            totalScore += 30;
+        }
+        
+        // 位置得分
+        Double rValue = (Double) stockResult.get("R");
+        if (rValue != null) {
+            if (rValue < 0.3) {
+                totalScore += 30;
+            } else if (rValue <= 0.7) {
+                totalScore += 15;
+            }
+        }
         
         // 简单评级
-        String rating = sectorMatch ? "⭐⭐" : "⭐";
-        sb.append(" | ").append(rating);
+        String rating;
+        if (totalScore >= 80) {
+            rating = "⭐⭐⭐";
+        } else if (totalScore >= 60) {
+            rating = "⭐⭐";
+        } else if (totalScore >= 40) {
+            rating = "⭐";
+        } else if (totalScore >= 20) {
+            rating = "⚠️";
+        } else {
+            rating = "❌";
+        }
         
+        sb.append(" | 【得分】").append(totalScore);
+        sb.append(" | ").append(rating);
         sb.append(" | 理由:规则评估");
-        sb.append(" | 建议:").append(sectorMatch ? "可关注" : "谨慎");
+        sb.append(" | 建议:").append(totalScore >= 60 ? "可关注" : "谨慎");
         
         return sb.toString();
     }
@@ -1039,43 +1215,137 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
      * 推断股票所属板块类型（简化版）
      */
     private String inferSectorType(String stockName) {
-        if (stockName == null) return "UNKNOWN";
+        if (stockName == null) return "未知";
         
-        // 防守型板块关键词
-        if (stockName.contains("银行") || stockName.contains("保险") || 
-            stockName.contains("农业") || stockName.contains("能源") ||
-            stockName.contains("石油") || stockName.contains("煤炭")) {
-            return "DEFENSIVE";
+        // 券商
+        if (stockName.contains("证券") || stockName.contains("券商") || 
+            stockName.contains("东方") || stockName.contains("中信") ||
+            stockName.contains("华泰") || stockName.contains("国泰")) {
+            return "券商";
         }
         
-        // 进攻型板块关键词
-        if (stockName.contains("科技") || stockName.contains("电子") || 
-            stockName.contains("芯片") || stockName.contains("半导体") ||
-            stockName.contains("机器人") || stockName.contains("智能")) {
-            return "AGGRESSIVE";
+        // 银行
+        if (stockName.contains("银行")) {
+            return "银行";
         }
         
-        // 复苏型板块关键词
+        // 半导体/科技
+        if (stockName.contains("芯片") || stockName.contains("半导体") || 
+            stockName.contains("电子") || stockName.contains("科技") ||
+            stockName.contains("集成") || stockName.contains("微电")) {
+            return "半导体/科技";
+        }
+        
+        // 白酒/消费
+        if (stockName.contains("酒") || stockName.contains("茅台") || 
+            stockName.contains("五粮液") || stockName.contains("洋河")) {
+            return "白酒";
+        }
+        
+        // 医药
+        if (stockName.contains("药") || stockName.contains("医疗") || 
+            stockName.contains("生物") || stockName.contains("健康")) {
+            return "医药";
+        }
+        
+        // 新能源
+        if (stockName.contains("新能源") || stockName.contains("锂电") || 
+            stockName.contains("光伏") || stockName.contains("太阳能") ||
+            stockName.contains("宁德")) {
+            return "新能源";
+        }
+        
+        // 房地产
+        if (stockName.contains("地产") || stockName.contains("置业") || 
+            stockName.contains("万科") || stockName.contains("保利")) {
+            return "房地产";
+        }
+        
+        // 军工
+        if (stockName.contains("军工") || stockName.contains("航空") || 
+            stockName.contains("航天") || stockName.contains("船舶")) {
+            return "军工";
+        }
+        
+        // 黄金/有色
+        if (stockName.contains("黄金") || stockName.contains("有色") || 
+            stockName.contains("金属") || stockName.contains("矿业")) {
+            return "黄金/有色";
+        }
+        
+        // 煤炭/石油
+        if (stockName.contains("煤炭") || stockName.contains("石油") || 
+            stockName.contains("石化") || stockName.contains("能源")) {
+            return "煤炭/石油";
+        }
+        
+        // 公用事业
+        if (stockName.contains("电力") || stockName.contains("水务") || 
+            stockName.contains("燃气") || stockName.contains("公用")) {
+            return "公用事业";
+        }
+        
+        // 互联网/传媒
+        if (stockName.contains("互联网") || stockName.contains("传媒") || 
+            stockName.contains("网络") || stockName.contains("游戏") ||
+            stockName.contains("影视")) {
+            return "互联网/传媒";
+        }
+        
+        // 消费(食品/家电)
+        if (stockName.contains("食品") || stockName.contains("家电") || 
+            stockName.contains("海尔") || stockName.contains("美的") ||
+            stockName.contains("格力")) {
+            return "消费(食品/家电)";
+        }
+        
+        // 建材/基建
+        if (stockName.contains("建材") || stockName.contains("基建") || 
+            stockName.contains("水泥") || stockName.contains("建筑")) {
+            return "建材/基建";
+        }
+        
+        // 农林牧渔
+        if (stockName.contains("农业") || stockName.contains("牧业") || 
+            stockName.contains("渔业") || stockName.contains("饲料")) {
+            return "农林牧渔";
+        }
+        
+        // 旅游/酒店
         if (stockName.contains("旅游") || stockName.contains("酒店") || 
-            stockName.contains("航空") || stockName.contains("物流") ||
-            stockName.contains("中药") || stockName.contains("医药")) {
-            return "RECOVERY";
+            stockName.contains("景区") || stockName.contains("免税")) {
+            return "旅游/酒店";
         }
         
-        return "UNKNOWN";
+        return "其他";
     }
     
     /**
-     * 检查板块是否匹配当前策略
+     * 为箱顶区域的股票生成简单建议（不调用AI，节省token）
      */
-    private boolean checkSectorMatch(String sectorType, String marketStrategy) {
-        if ("UNKNOWN".equals(sectorType)) {
-            return false;
+    private String generateSimpleAdviceForBoxTop(String stockName, Map<String, Object> stockResult, String marketPhase) {
+        StringBuilder sb = new StringBuilder();
+        
+        sb.append("【大盘】").append(getMarketContextDescription(marketPhase));
+        sb.append(" | 【个股】").append(stockResult.get("position"));
+        
+        // 简单的板块判断逻辑
+        String sectorType = inferSectorType(stockName);
+        sb.append(" | 【板块】").append(sectorType);
+        
+        // 箱顶区域提示
+        Double rValue = (Double) stockResult.get("R");
+        if (rValue != null) {
+            sb.append(String.format(" | R值=%.2f(箱顶)", rValue));
         }
-        // 板块类型与策略类型一致即为匹配
-        return sectorType.equals(marketStrategy);
+        
+        // 给出卖出建议
+        sb.append(" | ⚠️ 暂不推荐");
+        sb.append(" | 理由:处于箱顶区域，风险较高");
+        sb.append(" | 建议:考虑卖出或观望");
+        
+        return sb.toString();
     }
-    
     /**
      * 解析策略建议字符串，提取星级、理由、板块、建议等字段
      */
