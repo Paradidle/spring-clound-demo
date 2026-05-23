@@ -57,11 +57,15 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
     private final IStockDailyService stockDailyService;
     private final IStockBasicService stockBasicService;
 
-    @Value("${spring.ai.dashscope.api-key}")
+    @Value("${spring.ai.deepseek.api-key}")
     private String apiKey;
 
-    private static final String DASHSCOPE_API_URL = "https://dashscope.aliyuncs.com/api/v1/services/aigc/text-generation/generation";
-    private static final String MODEL_NAME = "qwen-turbo";  // 使用turbo模型，速度更快
+    @Value("${spring.ai.deepseek.base-url:https://api.deepseek.com/v1}")
+    private String baseUrl;
+
+    @Value("${spring.ai.deepseek.model:deepseek-chat}")
+    private String modelName;
+
     private static final int THREAD_POOL_SIZE = 5; // 多线程池大小
     private static final String RESULT_DIR = "stock_analysis_results";
     private static final String PROGRESS_FILE = "analysis_progress.txt";
@@ -680,13 +684,15 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
     }
 
     /**
-     * 直接调用 DashScope API
+     * 直接调用 DeepSeek API (兼容OpenAI格式)
      */
     private String callDashScopeAPI(String prompt) {
-        JSONObject requestBody = new JSONObject();
-        requestBody.put("model", MODEL_NAME);
+        // DeepSeek使用OpenAI兼容格式
+        String apiUrl = baseUrl + "/chat/completions";
         
-        JSONObject input = new JSONObject();
+        JSONObject requestBody = new JSONObject();
+        requestBody.put("model", modelName);
+        
         JSONArray messages = new JSONArray();
         
         JSONObject message = new JSONObject();
@@ -694,16 +700,11 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
         message.put("content", prompt);
         messages.add(message);
         
-        input.put("messages", messages);
-        requestBody.put("input", input);
+        requestBody.put("messages", messages);
+        requestBody.put("max_tokens", 500);  // 限制输出长度
+        requestBody.put("temperature", 0.3);  // 降低温度，使输出更确定性、更快
         
-        JSONObject parameters = new JSONObject();
-        parameters.put("result_format", "message");
-        parameters.put("max_tokens", 500);  // 限制输出长度
-        parameters.put("temperature", 0.3);  // 降低温度，使输出更确定性、更快
-        requestBody.put("parameters", parameters);
-        
-        HttpResponse response = HttpRequest.post(DASHSCOPE_API_URL)
+        HttpResponse response = HttpRequest.post(apiUrl)
                 .header("Authorization", "Bearer " + apiKey)
                 .header("Content-Type", "application/json")
                 .body(requestBody.toJSONString())
@@ -711,24 +712,22 @@ public class DashScopeAnalysisServiceImpl implements DashScopeAnalysisService {
                 .execute();
         
         if (!response.isOk()) {
-            throw new RuntimeException("DashScope API调用失败: " + response.body());
+            throw new RuntimeException("DeepSeek API调用失败: " + response.body());
         }
         
         JSONObject responseBody = JSON.parseObject(response.body());
-        JSONObject output = responseBody.getJSONObject("output");
         
-        if (output != null) {
-            JSONArray choices = output.getJSONArray("choices");
-            if (choices != null && !choices.isEmpty()) {
-                JSONObject firstChoice = choices.getJSONObject(0);
-                JSONObject msg = firstChoice.getJSONObject("message");
-                if (msg != null) {
-                    return msg.getString("content");
-                }
+        // OpenAI格式响应解析
+        JSONArray choices = responseBody.getJSONArray("choices");
+        if (choices != null && !choices.isEmpty()) {
+            JSONObject firstChoice = choices.getJSONObject(0);
+            JSONObject msg = firstChoice.getJSONObject("message");
+            if (msg != null) {
+                return msg.getString("content");
             }
         }
         
-        throw new RuntimeException("无法解析DashScope API响应");
+        throw new RuntimeException("无法解析DeepSeek API响应");
     }
 
     @Override

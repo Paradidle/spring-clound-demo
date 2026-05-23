@@ -57,7 +57,7 @@ public class StockServiceImpl implements StockService {
     
     // 全局速率限制器：每分钟最多100次请求
     private static final int MAX_REQUESTS_PER_MINUTE = 100;
-    private static final long MIN_INTERVAL_MS = 60000 / MAX_REQUESTS_PER_MINUTE; // 每次请求最小间隔600ms
+    private static final long MIN_INTERVAL_MS = 6000 / MAX_REQUESTS_PER_MINUTE; // 每次请求最小间隔600ms
     private static volatile long lastRequestTime = 0;
 
     private String httpGet(String url) {
