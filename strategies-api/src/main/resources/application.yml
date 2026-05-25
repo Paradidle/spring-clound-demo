@@ -5,7 +5,7 @@ spring:
     deepseek:
       api-key: ${DEEPSEEK_API_KEY}
       base-url: https://api.deepseek.com/v1
-      model: deepseek-chat
+      model: deepseek-v4-pro
       read-timeout: 30000
     chat:
       client:
